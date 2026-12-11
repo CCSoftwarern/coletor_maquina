@@ -235,6 +235,30 @@ ambiente acima.
 > conexão AMQP atual é em texto puro (5672). Para produção sensível, prefira
 > VPN/túnel ou um RabbitMQ com TLS (5671) acessível ao Render.
 
+### E no plano free?
+
+**Background Worker free não existe**: no Render, o plano Free vale apenas para
+Web Service, Postgres, Key Value e Static Site. A alternativa gratuita é rodar
+o mesmo código como **Web Service free** (há um Blueprint pronto em
+`render.free.yaml` na raiz):
+
+- Tipo: Web Service, plano **Free**, `healthCheckPath: /health`;
+- Build/start e variáveis iguais às do worker — **não** defina
+  `HEALTH_PORT=0`: o código detecta o `PORT` do Render e sobe o health em
+  `0.0.0.0:$PORT` automaticamente;
+- Limitações do free: o serviço **dorme após 15 min sem tráfego HTTP** e leva
+  ~1 min para acordar na próxima requisição; limite de 750h free/mês;
+  filesystem efêmero (sem problema: logs vão para stdout).
+- Enquanto dorme, as mensagens **não se perdem**: ficam na fila durável do
+  RabbitMQ e são processadas assim que o serviço acorda.
+- Para processar com baixa latência sem custo: aponte um monitor externo
+  gratuito (ex.: UptimeRobot/cron-job.org) para `https://<servico>.onrender.com/health`
+  a cada 5–10 min. Isso acorda o serviço e mantém o consumo quase contínuo
+  (consome ~720h/mês, dentro das 750h free se for o único serviço free).
+
+> O free é “best effort” (pode reiniciar/suspender). Para produção, o worker
+> pago (`0.5c-512mb`, US$ 7/mês) é o recomendado.
+
 ## Limpeza de duplicados antigos
 
 O serviço não apaga registros existentes. Se a coleção já tiver duplicados de

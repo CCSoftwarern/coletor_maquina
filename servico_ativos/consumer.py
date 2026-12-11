@@ -177,11 +177,18 @@ def apply_env_overrides(config):
         "MAX_TENTATIVAS", proc.get("max_tentativas", 5)
     )
 
-    # Render injeta PORT em web services; worker nao precisa de HTTP,
-    # mas HEALTH_PORT=0 desativa o servidor de health.
-    health["port"] = _env_int("HEALTH_PORT", health.get("port", 0))
+    # Worker: HEALTH_PORT=0 desativa o HTTP. Web service (inclusive free):
+    # o Render injeta PORT; nesse caso o health sobe em 0.0.0.0:$PORT.
+    if "HEALTH_PORT" in os.environ:
+        health["port"] = _env_int("HEALTH_PORT", health.get("port", 0))
+    elif "PORT" in os.environ:
+        health["port"] = _env_int("PORT", health.get("port", 0))
+    else:
+        health["port"] = health.get("port", 0)
     if "HEALTH_HOST" in os.environ:
         health["host"] = os.environ["HEALTH_HOST"]
+    elif "PORT" in os.environ and "HEALTH_PORT" not in os.environ:
+        health["host"] = "0.0.0.0"
 
     if "LOG_LEVEL" in os.environ:
         log["nivel"] = os.environ["LOG_LEVEL"]
