@@ -60,6 +60,159 @@ def load_config(path):
         return json.load(f)
 
 
+def _env_int(name, default):
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _env_bool(name, default):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return str(raw).strip().lower() in ("1", "true", "yes", "on", "sim")
+
+
+def default_config():
+    """Configuracao padrao usada quando nao ha config.json (ex.: Render)."""
+    return {
+        "mongodb": {
+            "uri": "",
+            "database": "ccsoftware",
+            "collection": "ativos",
+            "timeout_ms": 15000,
+            "connect_timeout_ms": 15000,
+            "socket_timeout_ms": 30000,
+            "criar_indices": True,
+        },
+        "rabbitmq": {
+            "host": "localhost",
+            "port": 5672,
+            "virtual_host": "/",
+            "username": "",
+            "password": "",
+            "queue": "coletor_maquina",
+            "prefetch": 1,
+            "timeout": 15,
+            "heartbeat": 60,
+            "connection_attempts": 3,
+            "retry_delay": 2,
+            "use_system_proxy": False,
+            "proxy": {"enabled": False, "host": "", "port": 8080,
+                      "username": "", "password": ""},
+            "proxy_timeout": 8,
+        },
+        "processamento": {
+            "specs_field": "specs",
+            "specs_formato": "preservar",
+            "usar_id_sequencial": True,
+            "max_tentativas": 5,
+            "espera_retry_segundos": 2,
+            "fila_erros": "coletor_maquina_erros",
+            "declarar_fila_erros": True,
+            "default_fields": {
+                "nome": "AUTO",
+                "tipo": "Computador",
+                "filial": "MATRIZ",
+                "status": "Ativo",
+                "responsavel": "",
+                "descricao": "",
+                "cliente_id": 0,
+                "cliente_nome": "",
+            },
+        },
+        "health": {"host": "127.0.0.1", "port": 0},
+        "log": {"nivel": "INFO", "arquivo": "", "tamanho_max_bytes": 5242880, "backups": 3},
+    }
+
+
+def apply_env_overrides(config):
+    """Aplica variaveis de ambiente sobre a configuracao (Render/cloud)."""
+    config = json.loads(json.dumps(config))
+    mongo = config.setdefault("mongodb", {})
+    rabbit = config.setdefault("rabbitmq", {})
+    proc = config.setdefault("processamento", {})
+    health = config.setdefault("health", {})
+    log = config.setdefault("log", {})
+    proxy = rabbit.setdefault("proxy", {})
+
+    if "MONGODB_URI" in os.environ:
+        mongo["uri"] = os.environ["MONGODB_URI"]
+    if "MONGODB_DATABASE" in os.environ:
+        mongo["database"] = os.environ["MONGODB_DATABASE"]
+    if "MONGODB_COLLECTION" in os.environ:
+        mongo["collection"] = os.environ["MONGODB_COLLECTION"]
+    mongo["timeout_ms"] = _env_int("MONGODB_TIMEOUT_MS", mongo.get("timeout_ms", 15000))
+
+    if "RABBITMQ_HOST" in os.environ:
+        rabbit["host"] = os.environ["RABBITMQ_HOST"]
+    rabbit["port"] = _env_int("RABBITMQ_PORT", rabbit.get("port", 5672))
+    if "RABBITMQ_VHOST" in os.environ:
+        rabbit["virtual_host"] = os.environ["RABBITMQ_VHOST"]
+    if "RABBITMQ_USERNAME" in os.environ:
+        rabbit["username"] = os.environ["RABBITMQ_USERNAME"]
+    if "RABBITMQ_PASSWORD" in os.environ:
+        rabbit["password"] = os.environ["RABBITMQ_PASSWORD"]
+    if "RABBITMQ_QUEUE" in os.environ:
+        rabbit["queue"] = os.environ["RABBITMQ_QUEUE"]
+    if "RABBITMQ_USE_SYSTEM_PROXY" in os.environ:
+        rabbit["use_system_proxy"] = _env_bool(
+            "RABBITMQ_USE_SYSTEM_PROXY", rabbit.get("use_system_proxy", False)
+        )
+    if "RABBITMQ_PROXY_ENABLED" in os.environ:
+        proxy["enabled"] = _env_bool(
+            "RABBITMQ_PROXY_ENABLED", proxy.get("enabled", False)
+        )
+    if "RABBITMQ_PROXY_HOST" in os.environ:
+        proxy["host"] = os.environ["RABBITMQ_PROXY_HOST"]
+    proxy["port"] = _env_int("RABBITMQ_PROXY_PORT", proxy.get("port", 8080))
+
+    if "FILA_ERROS" in os.environ:
+        proc["fila_erros"] = os.environ["FILA_ERROS"]
+    proc["max_tentativas"] = _env_int(
+        "MAX_TENTATIVAS", proc.get("max_tentativas", 5)
+    )
+
+    # Render injeta PORT em web services; worker nao precisa de HTTP,
+    # mas HEALTH_PORT=0 desativa o servidor de health.
+    health["port"] = _env_int("HEALTH_PORT", health.get("port", 0))
+    if "HEALTH_HOST" in os.environ:
+        health["host"] = os.environ["HEALTH_HOST"]
+
+    if "LOG_LEVEL" in os.environ:
+        log["nivel"] = os.environ["LOG_LEVEL"]
+    if "LOG_FILE" in os.environ:
+        log["arquivo"] = os.environ["LOG_FILE"]
+    return config
+
+
+def load_config_for_main(explicit_path=None):
+    """Carrega config de arquivo, CONFIG_JSON ou variaveis de ambiente."""
+    if explicit_path:
+        return apply_env_overrides(load_config(explicit_path))
+
+    env_json = os.environ.get("CONFIG_JSON")
+    if env_json:
+        return apply_env_overrides(json.loads(env_json))
+
+    default_path = default_config_path()
+    if default_path.exists():
+        return apply_env_overrides(load_config(default_path))
+
+    if any(key in os.environ for key in ("MONGODB_URI", "RABBITMQ_HOST", "RABBITMQ_USERNAME")):
+        return apply_env_overrides(default_config())
+
+    raise FileNotFoundError(
+        f"Arquivo de configuracao nao encontrado: {default_path}. "
+        "No Render, defina as variaveis MONGODB_URI, RABBITMQ_HOST, "
+        "RABBITMQ_USERNAME e RABBITMQ_PASSWORD."
+    )
+
+
 def setup_logging(config):
     log_cfg = config.get("log", {}) or {}
     level = getattr(logging, str(log_cfg.get("nivel", "INFO")).upper(), logging.INFO)
@@ -605,43 +758,11 @@ class AtivosService:
         return salvo or dict(dinamicos, **novo), inserido
 
     # ------------------------- RabbitMQ -------------------------
-    def _open_rabbit(self):
+    def _connect_rabbit(self, host, port):
         rb = self.rb
-        host = rb.get("host", "localhost")
-        port = int(rb.get("port", 5672))
-        proxy = resolve_proxy(rb)
-
-        tunnel = None
-        connect_host = host
-        connect_port = port
-
-        if proxy:
-            if not PYSOCKS_AVAILABLE:
-                logger.warning("pysocks nao instalado; seguindo sem proxy")
-            else:
-                try:
-                    tunnel = _ProxyTunnel(
-                        proxy["host"], proxy["port"], host, port,
-                        username=proxy.get("username"),
-                        password=proxy.get("password"),
-                        connect_timeout=float(rb.get("proxy_timeout", 8)),
-                    )
-                    connect_port = tunnel.start()
-                    connect_host = "127.0.0.1"
-                except Exception as e:
-                    logger.warning(
-                        "Proxy %s:%s indisponivel (%s: %s); tentando conexao direta",
-                        proxy["host"], proxy["port"], type(e).__name__, e,
-                    )
-                    if tunnel is not None:
-                        tunnel.close()
-                    tunnel = None
-                    connect_host = host
-                    connect_port = port
-
         params = pika.ConnectionParameters(
-            host=connect_host,
-            port=connect_port,
+            host=host,
+            port=int(port),
             virtual_host=rb.get("virtual_host", "/"),
             credentials=pika.PlainCredentials(
                 rb.get("username", "guest"), rb.get("password", "guest")
@@ -652,19 +773,43 @@ class AtivosService:
             blocked_connection_timeout=self.timeout,
             heartbeat=int(rb.get("heartbeat", 60)),
         )
+        return pika.Connection(params, timeout=self.timeout)
 
-        try:
-            connection = pika.Connection(params, timeout=self.timeout)
-        except Exception:
-            if tunnel is not None:
-                tunnel.close()
-            raise
+    def _open_rabbit(self):
+        rb = self.rb
+        host = rb.get("host", "localhost")
+        port = int(rb.get("port", 5672))
+        proxy = resolve_proxy(rb)
 
-        logger.info(
-            "RabbitMQ conectado: %s:%s fila '%s'%s",
-            host, port, self.queue, " (via proxy)" if proxy and tunnel else "",
-        )
-        return connection, tunnel
+        if proxy and PYSOCKS_AVAILABLE:
+            tunnel = None
+            try:
+                tunnel = _ProxyTunnel(
+                    proxy["host"], proxy["port"], host, port,
+                    username=proxy.get("username"),
+                    password=proxy.get("password"),
+                    connect_timeout=float(rb.get("proxy_timeout", 8)),
+                )
+                local_port = tunnel.start()
+                connection = self._connect_rabbit("127.0.0.1", local_port)
+                logger.info(
+                    "RabbitMQ conectado: %s:%s fila '%s' (via proxy %s:%s)",
+                    host, port, self.queue, proxy["host"], proxy["port"],
+                )
+                return connection, tunnel
+            except Exception as e:
+                if tunnel is not None:
+                    tunnel.close()
+                logger.warning(
+                    "Falha ao conectar pelo proxy %s:%s (%s: %s); tentando conexao direta",
+                    proxy["host"], proxy["port"], type(e).__name__, e,
+                )
+        elif proxy:
+            logger.warning("pysocks nao instalado; seguindo sem proxy")
+
+        connection = self._connect_rabbit(host, port)
+        logger.info("RabbitMQ conectado: %s:%s fila '%s'", host, port, self.queue)
+        return connection, None
 
     def _publish(self, channel, payload_bytes, headers):
         channel.basic_publish(
@@ -917,7 +1062,7 @@ def main(argv=None):
         return 0
 
     try:
-        config = load_config(args.config or default_config_path())
+        config = load_config_for_main(args.config)
     except Exception as e:
         print(f"[ERRO] {e}")
         return 1

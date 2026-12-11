@@ -1,0 +1,39 @@
+services:
+  - type: worker
+    name: servico-ativos-coletor
+    runtime: python
+    rootDir: servico_ativos
+    plan: 0.5c-512mb
+    region: virginia
+    numInstances: 1
+    buildCommand: pip install -r requirements.txt
+    startCommand: python consumer.py
+    envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DATABASE
+        value: ccsoftware
+      - key: MONGODB_COLLECTION
+        value: ativos
+      - key: RABBITMQ_HOST
+        value: 163.176.90.156
+      - key: RABBITMQ_PORT
+        value: "5672"
+      - key: RABBITMQ_VHOST
+        value: /
+      - key: RABBITMQ_USERNAME
+        sync: false
+      - key: RABBITMQ_PASSWORD
+        sync: false
+      - key: RABBITMQ_QUEUE
+        value: coletor_maquina
+      - key: RABBITMQ_USE_SYSTEM_PROXY
+        value: "false"
+      - key: HEALTH_PORT
+        value: "0"
+      - key: LOG_LEVEL
+        value: INFO
+      - key: LOG_FILE
+        value: ""

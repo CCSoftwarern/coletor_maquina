@@ -13,10 +13,18 @@ coletor_maquina/
 ├── config.json                    # Configuração (RabbitMQ, proxy, agente)
 ├── requirements.txt               # Dependências Python
 ├── build.bat                      # Build do agente + instalador
-└── dist/
-    ├── coletor_maquina.exe        # Agente
-    ├── Instalador_Coletor_Maquina.exe
-    └── config.json
+├── dist/
+│   ├── coletor_maquina.exe        # Agente
+│   ├── Instalador_Coletor_Maquina.exe
+│   └── config.json
+└── servico_ativos/                # Microserviço RabbitMQ → MongoDB Atlas
+    ├── consumer.py
+    ├── config.json
+    ├── config.example.json
+    ├── requirements.txt
+    ├── run.bat
+    ├── build.bat
+    └── README.md
 ```
 
 ## Informações Coletadas
@@ -192,6 +200,28 @@ coletor_maquina.exe --versao          :: mostra a versão
 ```
 
 O log fica em `%PROGRAMDATA%\coletor_maquina\agente.log` (rotacionado em 2 MB).
+
+## Microserviço de ativos (RabbitMQ → MongoDB Atlas)
+O `servico_ativos/` consome a fila `coletor_maquina` e mantém **um registro por
+ativo** na coleção `ativos` do MongoDB Atlas:
+
+- cria o ativo na primeira mensagem;
+- atualiza o mesmo registro nas próximas (chave `agent_id`);
+- reconhece ativos antigos sem `agent_id` por `machine_uuid`, `mac`, `hostname`
+  e `nome`, preenchendo o identificador na primeira atualização;
+- preserva os campos editados manualmente no dashboard (`filial`,
+  `responsavel`, `cliente`, etc.);
+- incrementa `coletas` e atualiza `updated_at` / `ultima_coleta`;
+- envia falhas para a fila `coletor_maquina_erros`.
+
+```cmd
+cd servico_ativos
+pip install -r requirements.txt
+python consumer.py --config config.json
+```
+
+Detalhes de configuração, schema gravado, health check e execução como serviço
+estão em `servico_ativos\README.md`.
 
 ## Build
 ```cmd
