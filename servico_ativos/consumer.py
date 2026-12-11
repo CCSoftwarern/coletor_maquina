@@ -786,6 +786,11 @@ class AtivosService:
         rb = self.rb
         host = rb.get("host", "localhost")
         port = int(rb.get("port", 5672))
+        logger.info(
+            "Conectando ao RabbitMQ: %s:%s vhost=%r fila=%r usuario=%r",
+            host, port, rb.get("virtual_host", "/"), self.queue,
+            rb.get("username", ""),
+        )
         proxy = resolve_proxy(rb)
 
         if proxy and PYSOCKS_AVAILABLE:
@@ -968,7 +973,7 @@ class AtivosService:
                 self._consume_forever()
                 backoff = 5
             except Exception as e:
-                logger.error("Erro no consumo: %s: %s", type(e).__name__, e)
+                logger.error("Erro no consumo: %s: %r", type(e).__name__, e)
             finally:
                 self.mongo_conectado = False
                 if self.mongo_client is not None:
