@@ -1,7 +1,15 @@
 build/
 dist/
+build_instalador/
+dist_instalador/
 *.spec
 __pycache__/
 *.pyc
 *.pyo
 config.json
+servico_ativos/config.json
+servico_ativos/*.log
+servico_ativos/*.log.*
+servico_ativos/build/
+servico_ativos/dist/
+servico_ativos/*.spec

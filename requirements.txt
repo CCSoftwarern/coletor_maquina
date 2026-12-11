@@ -1,5 +1,4 @@
 psutil>=5.9.0
 wmi>=1.5.1
-pymongo>=4.6.0
-dnspython>=2.4.0
+pika>=1.5.1
 pysocks>=1.7.1

@@ -1,0 +1,62 @@
+{
+  "mongodb": {
+    "uri": "mongodb+srv://USUARIO:SENHA@cluster0.xxxxx.mongodb.net/?appName=Cluster0",
+    "database": "ccsoftware",
+    "collection": "ativos",
+    "timeout_ms": 15000,
+    "connect_timeout_ms": 15000,
+    "socket_timeout_ms": 30000,
+    "criar_indices": true
+  },
+  "rabbitmq": {
+    "host": "163.176.90.156",
+    "port": 5672,
+    "virtual_host": "/",
+    "username": "USUARIO",
+    "password": "SENHA",
+    "queue": "coletor_maquina",
+    "prefetch": 1,
+    "timeout": 15,
+    "heartbeat": 60,
+    "connection_attempts": 3,
+    "retry_delay": 2,
+    "use_system_proxy": true,
+    "proxy": {
+      "enabled": false,
+      "host": "",
+      "port": 8080,
+      "username": "",
+      "password": ""
+    },
+    "proxy_timeout": 8
+  },
+  "processamento": {
+    "specs_field": "specs",
+    "specs_formato": "preservar",
+    "usar_id_sequencial": true,
+    "max_tentativas": 5,
+    "espera_retry_segundos": 2,
+    "fila_erros": "coletor_maquina_erros",
+    "declarar_fila_erros": true,
+    "default_fields": {
+      "nome": "AUTO",
+      "tipo": "Computador",
+      "filial": "MATRIZ",
+      "status": "Ativo",
+      "responsavel": "",
+      "descricao": "",
+      "cliente_id": 0,
+      "cliente_nome": ""
+    }
+  },
+  "health": {
+    "host": "127.0.0.1",
+    "port": 8081
+  },
+  "log": {
+    "nivel": "INFO",
+    "arquivo": "consumer.log",
+    "tamanho_max_bytes": 5242880,
+    "backups": 3
+  }
+}

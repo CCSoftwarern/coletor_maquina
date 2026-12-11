@@ -5,13 +5,21 @@ import socket
 import uuid
 import sys
 import os
-import struct
+import threading
+import argparse
+import hashlib
+import re
+import subprocess
+import tempfile
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from datetime import datetime
 import time
 
-from pymongo import MongoClient
-from pymongo.errors import PyMongoError
+APP_VERSION = "1.0.0"
+APP_NAME = "Coletor de Maquina"
+TASK_BASE_NAME = "ColetorMaquina"
 
 try:
     import socks
@@ -38,7 +46,7 @@ def load_config():
     if not config_path.exists():
         print(f"[ERRO] Arquivo de configuração não encontrado: {config_path}")
         sys.exit(1)
-    with open(config_path, 'r', encoding='utf-8') as f:
+    with open(config_path, 'r', encoding='utf-8-sig') as f:
         return json.load(f)
 
 
@@ -51,72 +59,266 @@ def safe_get(obj, attr, default="-"):
         return default
 
 
-def get_system_proxy():
-    """Detecta proxy configurado no Windows (Internet Options)."""
+def _parse_proxy_server(value):
+    """Converte formatos de proxy em (host, porta).
+
+    Aceita '10.61.3.1:8080', 'http://10.61.3.1:8080' e
+    'http=10.61.3.1:8080;https=10.61.3.2:8080'.
+    """
+    if not value:
+        return None
+    value = str(value).strip()
+    if not value:
+        return None
+    if "=" in value:
+        for part in value.split(";"):
+            if part.lower().startswith("http="):
+                value = part.split("=", 1)[1]
+                break
+    if "://" not in value:
+        value = "http://" + value
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", ""):
+        return None  # socks/https nao suportados nativamente aqui
+    host = parsed.hostname
+    if not host:
+        return None
+    try:
+        port = parsed.port or 8080
+    except ValueError:
+        return None
+    return host, port
+
+
+def get_system_proxy(target_host=None):
+    """Detecta automaticamente o proxy HTTP do sistema.
+
+    Considera as variaveis de ambiente (HTTP_PROXY/HTTPS_PROXY) e as
+    configuracoes do Windows (Internet Options / GPO), respeitando a
+    lista de excecoes. Como cada filial tem seu proprio proxy, nada fica
+    fixo no config.json.
+    """
+    try:
+        if target_host and urllib.request.proxy_bypass(target_host):
+            print(f"[INFO] {target_host} esta na lista de excecoes do proxy; conexao direta")
+            return None
+
+        proxies = urllib.request.getproxies()
+        for scheme in ("https", "http"):
+            parsed = _parse_proxy_server(proxies.get(scheme))
+            if parsed:
+                print(f"[INFO] Proxy do sistema detectado: {parsed[0]}:{parsed[1]}")
+                return parsed
+
+        # Aviso quando a rede usa PAC (auto-config), que nao e suportado
+        try:
+            import winreg
+            key = winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            )
+            try:
+                auto_url, _ = winreg.QueryValueEx(key, "AutoConfigURL")
+            finally:
+                winreg.CloseKey(key)
+            if auto_url:
+                print("[AVISO] A rede usa proxy automatico (PAC). "
+                      "Configure 'rabbitmq.proxy' manualmente se o envio falhar.")
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"[AVISO] Falha ao detectar proxy do sistema: {type(e).__name__}: {e}")
+    return None
+
+
+def get_state_dir():
+    """Diretorio gravavel para arquivos do agente (id, log, ultimo envio)."""
+    candidates = []
+    if os.environ.get("PROGRAMDATA"):
+        candidates.append(Path(os.environ["PROGRAMDATA"]) / "coletor_maquina")
+    if os.environ.get("LOCALAPPDATA"):
+        candidates.append(Path(os.environ["LOCALAPPDATA"]) / "coletor_maquina")
+    candidates.append(Path(tempfile.gettempdir()) / "coletor_maquina")
+
+    for directory in candidates:
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            probe = directory / ".gravacao_teste"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            return directory
+        except Exception:
+            continue
+    return Path(tempfile.gettempdir()) / "coletor_maquina"
+
+
+def _read_text(path):
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+
+
+def _write_text(path, text):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return True
+    except Exception as e:
+        print(f"[AVISO] Nao foi possivel gravar {path}: {e}")
+        return False
+
+
+_INVALID_MACHINE_IDS = {
+    "03000200-0400-0500-0006-000700080009",
+    "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF",
+    "DEFAULTSTRING",
+    "NOTSPECIFIED",
+    "TOBEFILLEDBYO.E.M.",
+    "SYSTEMSERIALNUMBER",
+    "BASEBOARDSERIALNUMBER",
+    "CHASSISSERIALNUMBER",
+    "CHASSISASSETTAG",
+    "NONE",
+    "N/A",
+    "NA",
+    "UNKNOWN",
+    "INVALID",
+    "0123456789",
+    "123456789",
+    "1234567890",
+}
+
+_ID_ESTRATEGIAS = ("auto", "windows", "gerado", "composto")
+
+_UUID_PATTERN = re.compile(
+    r"^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$"
+)
+
+
+def _normalize_machine_id(value):
+    """Valida/normaliza um identificador de hardware no formato UUID."""
+    if not value:
+        return None
+    normalized = str(value).strip().strip("{}").replace(" ", "").upper()
+    compact = normalized.replace("-", "")
+    if not compact or compact == "0" * 32 or compact == "F" * 32:
+        return None
+    if normalized in _INVALID_MACHINE_IDS:
+        return None
+    if len(compact) == 32 and "-" not in normalized:
+        normalized = (
+            f"{compact[:8]}-{compact[8:12]}-{compact[12:16]}-"
+            f"{compact[16:20]}-{compact[20:]}"
+        )
+    if not _UUID_PATTERN.match(normalized):
+        return None
+    return normalized
+
+
+def _read_windows_machine_guid():
+    """Le o MachineGuid do Windows (unico por instalacao do sistema)."""
     try:
         import winreg
-        key = winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-        )
-        enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
-        if not enabled:
-            winreg.CloseKey(key)
-            return None
-        server, _ = winreg.QueryValueEx(key, "ProxyServer")
-        winreg.CloseKey(key)
-        if not server:
-            return None
-        # Formato: "host:porta" ou "http=host1:port1;https=host2:port2"
-        if "=" in server:
-            for part in server.split(";"):
-                if part.startswith("http="):
-                    server = part.split("=", 1)[1]
-                    break
-        host, port = server.split(":")[0], int(server.split(":")[1])
-        print(f"[INFO] Proxy do sistema detectado: {host}:{port}")
-        return host, port
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY, 0):
+            try:
+                key = winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"SOFTWARE\Microsoft\Cryptography",
+                    0,
+                    winreg.KEY_READ | view,
+                )
+            except OSError:
+                continue
+            try:
+                value, _ = winreg.QueryValueEx(key, "MachineGuid")
+            finally:
+                winreg.CloseKey(key)
+            if value:
+                return str(value)
     except Exception:
-        return None
+        pass
+    return None
 
 
-def _proxy_supports_connect(proxy_host, proxy_port):
-    """Verifica se o proxy suporta HTTP CONNECT tunneling (necessario para MongoDB)."""
-    if not PYSOCKS_AVAILABLE:
-        return False
-    try:
-        sock = socks.socksocket()
-        sock.set_proxy(socks.HTTP, proxy_host, proxy_port)
-        sock.settimeout(5)
-        sock.connect(("cluster0-shard-00-00.1lh3b.mongodb.net", 443))
-        sock.sendall(
-            b"CONNECT cluster0-shard-00-00.1lh3b.mongodb.net:443 HTTP/1.1\r\n"
-            b"Host: cluster0-shard-00-00.1lh3b.mongodb.net:443\r\n\r\n"
-        )
-        resp = sock.recv(256)
-        sock.close()
-        return b"200" in resp
-    except Exception:
-        return False
+def _mac_compact(machine_info):
+    mac = str(machine_info.get("mac", "") or "").strip()
+    if not mac or mac == "-":
+        return ""
+    return re.sub(r"[^0-9A-F]", "", mac.upper())
 
 
-def setup_proxy(proxy_host, proxy_port):
-    """Configura tunneling HTTP CONNECT via PySocks para todas as conexoes socket."""
-    if not PYSOCKS_AVAILABLE:
-        print("[AVISO] pysocks nao instalado, proxy ignorado")
-        return
+def _generated_agent_id():
+    """UUID gerado uma unica vez e persistido no disco."""
+    id_path = get_state_dir() / "agent_id.txt"
+    existing = _read_text(id_path)
+    if existing:
+        return existing
+    generated = str(uuid.uuid4())
+    _write_text(id_path, generated + "\n")
+    return generated
 
-    def _proxy_create_connection(address, timeout=None, source_address=None):
-        host, port = address
-        sock = socks.socksocket()
-        sock.set_proxy(socks.HTTP, proxy_host, proxy_port)
-        if timeout is not None:
-            sock.settimeout(timeout)
-        sock.connect((host, port))
-        return sock
 
-    socket.create_connection = _proxy_create_connection
-    print(f"[INFO] Proxy configurado: {proxy_host}:{proxy_port}")
+def _normalize_id_estrategia(value):
+    estrategia = str(value or "auto").strip().lower()
+    if estrategia not in _ID_ESTRATEGIAS:
+        print(f"[AVISO] id_estrategia '{estrategia}' desconhecida; usando 'auto'")
+        return "auto"
+    return estrategia
+
+
+def _resolve_base_id(machine_info, estrategia):
+    machine_uuid = _normalize_machine_id(machine_info.get("machine_uuid"))
+    machine_guid = _normalize_machine_id(_read_windows_machine_guid())
+
+    if estrategia == "windows":
+        if machine_guid:
+            return machine_guid, "windows"
+        return _generated_agent_id(), "gerado"
+
+    if estrategia == "gerado":
+        return _generated_agent_id(), "gerado"
+
+    # auto / composto: prioriza o UUID do hardware
+    if machine_uuid:
+        return machine_uuid, "smbios"
+    if machine_guid:
+        return machine_guid, "windows"
+    return _generated_agent_id(), "gerado"
+
+
+def get_agent_id(machine_info, estrategia="auto"):
+    """Retorna (id, origem) unico e estavel para identificar a maquina.
+
+    Estrategias (agente.id_estrategia):
+      - auto      : SMBIOS -> MachineGuid -> UUID gerado (padrao)
+      - windows   : sempre MachineGuid (unico por instalacao do Windows)
+      - gerado    : sempre UUID gerado e persistido localmente
+      - composto  : estrategia auto + MAC no final do ID (evita duplicidade
+                    quando o fabricante grava o mesmo UUID no lote)
+    """
+    estrategia = _normalize_id_estrategia(estrategia)
+    base_id, origem = _resolve_base_id(machine_info, estrategia)
+
+    if estrategia == "composto":
+        mac = _mac_compact(machine_info)
+        if mac:
+            return f"{base_id}-{mac}", origem
+        print("[AVISO] MAC indisponivel; identificador enviado sem composicao")
+
+    return base_id, origem
+
+
+def _build_fleet_hint(machine_info):
+    """Hash estavel para o backend distinguir maquinas com UUID duplicado."""
+    raw = "|".join(
+        str(machine_info.get(field, "") or "").strip().upper()
+        for field in ("machine_uuid", "mac", "hostname")
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 def collect_machine_info():
@@ -185,6 +387,14 @@ def collect_machine_info():
                 info["marca"] = safe_get(sys_list[0], "Manufacturer")
                 info["modelo"] = safe_get(sys_list[0], "Model")
                 info["num_serie"] = safe_get(sys_list[0], "SystemSKUNumber", safe_get(sys_list[0], "UUID"))
+
+            # UUID do hardware (SMBIOS) - usado como identificador do agente
+            try:
+                product_list = wmi_conn.Win32_ComputerSystemProduct()
+                if product_list:
+                    info["machine_uuid"] = safe_get(product_list[0], "UUID")
+            except Exception:
+                pass
             
             # CPU detalhada
             cpu_list = wmi_conn.Win32_Processor()
@@ -318,6 +528,8 @@ def collect_machine_info():
         info["modelo"] = "-"
     if "num_serie" not in info:
         info["num_serie"] = "-"
+    if "machine_uuid" not in info:
+        info["machine_uuid"] = "-"
     if "placa_mae" not in info:
         info["placa_mae"] = "-"
     if "fabricante_mb" not in info:
@@ -331,62 +543,8 @@ def collect_machine_info():
     return info
 
 
-def _rewrite_uri_to_port443(uri):
-    """Resolve SRV records de mongodb+srv:// e reescreve para mongodb:// na porta 443."""
-    import dns.resolver
-    import re
-
-    m = re.match(r"mongodb\+srv://(?:[^:]+:[^@]+@)?([^/?]+)", uri)
-    if not m:
-        return uri
-    hostname = m.group(1)
-
-    # Extrair user:pass se existir
-    cred_match = re.match(r"mongodb\+srv://([^:]+):([^@]+)@", uri)
-    user = cred_match.group(1) if cred_match else ""
-    password = cred_match.group(2) if cred_match else ""
-
-    # Extrair query string se existir
-    query_match = re.search(r"\?(.*)$", uri)
-    query = query_match.group(1) if query_match else ""
-
-    # Resolver SRV records
-    srv_records = dns.resolver.resolve(f"_mongodb._tcp.{hostname}", "SRV")
-    hosts = [f"{r.target.to_text().rstrip('.')}:443" for r in srv_records]
-
-    # Resolver TXT records para replica set
-    txt_records = dns.resolver.resolve(hostname, "TXT")
-    replica_set = None
-    auth_source = None
-    for r in txt_records:
-        for s in r.strings:
-            text = s.decode() if isinstance(s, bytes) else s
-            if text.startswith("replicaSet="):
-                replica_set = text.split("=", 1)[1]
-            elif text.startswith("authSource="):
-                auth_source = text.split("=", 1)[1]
-
-    # Montar nova URI
-    hosts_str = ",".join(hosts)
-    parts = [f"mongodb://{hosts_str}/"]
-    params = []
-    params.append("ssl=true")
-    if user and password:
-        parts = [f"mongodb://{user}:{password}@{hosts_str}/"]
-    if replica_set:
-        params.append(f"replicaSet={replica_set}")
-    if auth_source:
-        params.append(f"authSource={auth_source}")
-    if query:
-        params.append(query)
-
-    new_uri = parts[0] + "?" + "&".join(params) if params else parts[0]
-    print(f"[INFO] URI reescrita para porta 443: {hosts_str}")
-    return new_uri
-
-
 def _build_doc(machine_info, config):
-    """Monta o documento no formato esperado pela colecao."""
+    """Monta o documento completo (formato usado no message_format 'document')."""
     specs_field = config.get("specs_field", "specs")
     default_fields = dict(config.get("default_fields", {}))
 
@@ -401,97 +559,652 @@ def _build_doc(machine_info, config):
     return doc
 
 
-def _try_insert(uri, db_name, collection_name, doc, timeout_ms):
-    """Tenta inserir no MongoDB. Retorna True se sucesso."""
-    client = MongoClient(uri, serverSelectionTimeoutMS=timeout_ms)
-    try:
-        col = client[db_name][collection_name]
-        # Auto-incrementar campo "id"
-        last = col.find_one(sort=[("id", -1)])
-        doc["id"] = (last.get("id", 0) + 1) if last else 1
-        result = col.insert_one(doc)
-        doc["id"] = result.inserted_id
-        print(f"[SUCESSO] Documento inserido com ID: {result.inserted_id}")
-        return True
-    finally:
-        client.close()
+def _build_rabbit_payload(machine_info, config):
+    """Monta o corpo da mensagem enviada para a fila.
 
-
-def send_to_mongodb(config, machine_info):
-    """Insere as informacoes da maquina no MongoDB Atlas.
-    
-    Estrategia:
-    1. Tenta conexao direta (funciona na maioria dos casos)
-    2. Se falhar e proxy suportar CONNECT, tenta via proxy na porta 443
-    3. Se proxy nao suportar CONNECT, reporta erro com instrucoes
+    message_format:
+      - "flat"     -> apenas os dados coletados da maquina (padrao)
+      - "document" -> documento completo (created_at, campos padrao e specs)
     """
-    uri = config["mongodb_uri"]
-    db_name = config["database"]
-    collection_name = config["collection"]
-    timeout_ms = config.get("timeout_ms", 30000)
+    fmt = config.get("rabbitmq", {}).get("message_format", "flat").lower()
+    if fmt == "document":
+        doc = _build_doc(machine_info, config)
+        for key in ("agent_id", "agent_id_origem", "agent_id_estrategia",
+                    "agent_version", "fleet_hint"):
+            if key in machine_info:
+                doc[key] = machine_info[key]
+        return doc
+    return dict(machine_info)
 
-    print(f"[INFO] Conectando ao MongoDB: {db_name}.{collection_name}")
 
-    doc = _build_doc(machine_info, config)
+def _open_queue_channel(conn, queue, durable, timeout):
+    """Abre um canal e garante que a fila exista.
 
-    # Salvar socket original antes de qualquer monkey-patch
-    _original_create_connection = socket.create_connection
-
-    # Estrategia 1: conexao direta (sem proxy)
-    print("[INFO] Tentativa 1: conexao direta...")
+    Tenta primeiro a declaracao passiva (fila ja existente); se a fila
+    nao existir, cria com as opcoes configuradas. Se a declaracao falhar
+    por parametros diferentes, usa a fila existente mesmo assim.
+    """
     try:
-        if _try_insert(uri, db_name, collection_name, doc, timeout_ms):
-            return True
-    except Exception as e:
-        print(f"[AVISO] Conexao direta falhou: {type(e).__name__}")
+        ch = conn.channel(timeout=timeout)
+        ch.queue_declare(queue=queue, passive=True, timeout=timeout)
+        return ch
+    except Exception:
+        pass
 
-    # Estrategia 2: via proxy com CONNECT tunneling (porta 443)
-    proxy = get_system_proxy()
-    if proxy and PYSOCKS_AVAILABLE and _proxy_supports_connect(proxy[0], proxy[1]):
-        print(f"[INFO] Tentativa 2: via proxy {proxy[0]}:{proxy[1]} na porta 443...")
+    try:
+        ch = conn.channel(timeout=timeout)
+        ch.queue_declare(queue=queue, durable=durable, timeout=timeout)
+        return ch
+    except Exception:
+        ch = conn.channel(timeout=timeout)
+        ch.queue_declare(queue=queue, passive=True, timeout=timeout)
+        return ch
+
+
+class _ProxyTunnel:
+    """Relay TCP local que encaminha conexoes via proxy HTTP (CONNECT).
+
+    O pika nao suporta proxy nativamente. Entao abrimos um listener em
+    127.0.0.1 (porta aleatoria) e, a cada conexao recebida, abrimos um
+    tunel CONNECT pelo proxy ate o servidor RabbitMQ, repassando os bytes
+    nos dois sentidos.
+    """
+
+    def __init__(self, proxy_host, proxy_port, target_host, target_port,
+                 username=None, password=None, connect_timeout=10):
+        self.proxy_host = proxy_host
+        self.proxy_port = int(proxy_port)
+        self.target_host = target_host
+        self.target_port = int(target_port)
+        self.username = username
+        self.password = password
+        self.connect_timeout = connect_timeout
+        self._stop = threading.Event()
+        self._server = None
+
+    def start(self):
+        self._probe()
+        self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._server.bind(("127.0.0.1", 0))
+        self._server.listen(8)
+        self._server.settimeout(1)
+        self.local_port = self._server.getsockname()[1]
+        threading.Thread(target=self._accept_loop, daemon=True).start()
+        return self.local_port
+
+    def _probe(self):
+        """Valida o tunel CONNECT antes de subir o listener local."""
+        probe = socks.socksocket()
         try:
-            setup_proxy(proxy[0], proxy[1])
-            uri_443 = _rewrite_uri_to_port443(uri)
-            if _try_insert(uri_443, db_name, collection_name, doc, timeout_ms):
-                return True
-        except Exception as e:
-            print(f"[AVISO] Via proxy falhou: {type(e).__name__}")
+            probe.set_proxy(
+                socks.HTTP, self.proxy_host, self.proxy_port,
+                username=self.username or None,
+                password=self.password or None,
+            )
+            probe.settimeout(self.connect_timeout)
+            probe.connect((self.target_host, self.target_port))
         finally:
-            socket.create_connection = _original_create_connection
-    else:
-        if proxy:
-            print("[AVISO] Proxy nao suporta CONNECT tunneling para MongoDB")
+            try:
+                probe.close()
+            except OSError:
+                pass
 
-    print("[ERRO] Nao foi possivel conectar ao MongoDB Atlas")
-    print("[INFO] Verifique se a rede permite acesso a porta 27017 do Atlas")
-    print("[INFO] Ou adicione uma rota: route -p add 159.41.51.0 mask 255.255.255.0 GATEWAY")
+    def close(self):
+        self._stop.set()
+        try:
+            if self._server is not None:
+                self._server.close()
+        except OSError:
+            pass
+
+    def _accept_loop(self):
+        while not self._stop.is_set():
+            try:
+                client, _ = self._server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(client,), daemon=True).start()
+
+    def _handle(self, client):
+        upstream = None
+        try:
+            upstream = socks.socksocket()
+            upstream.set_proxy(
+                socks.HTTP, self.proxy_host, self.proxy_port,
+                username=self.username or None,
+                password=self.password or None,
+            )
+            upstream.settimeout(self.connect_timeout)
+            upstream.connect((self.target_host, self.target_port))
+            upstream.settimeout(None)
+            client.settimeout(None)
+
+            threading.Thread(target=self._pipe, args=(client, upstream), daemon=True).start()
+            self._pipe(upstream, client)
+        except Exception as e:
+            print(f"[AVISO] Tunnel do proxy falhou: {type(e).__name__}: {e}")
+            for s in (client, upstream):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+
+    @staticmethod
+    def _pipe(src, dst):
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for s in (src, dst):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+
+def _parse_proxy_settings(rb):
+    """Le o proxy das configuracoes do RabbitMQ.
+
+    Prioridade: bloco 'rabbitmq.proxy' com enabled=True; senao detecta o
+    proxy do sistema automaticamente (cada filial tem o seu), quando
+    'rabbitmq.use_system_proxy' for True (padrao).
+    """
+    proxy_cfg = rb.get("proxy") or {}
+    if proxy_cfg.get("enabled") and proxy_cfg.get("host"):
+        return {
+            "host": proxy_cfg.get("host", ""),
+            "port": proxy_cfg.get("port", 8080),
+            "username": proxy_cfg.get("username", ""),
+            "password": proxy_cfg.get("password", ""),
+        }
+    if rb.get("use_system_proxy", True):
+        sys_proxy = get_system_proxy(rb.get("host"))
+        if sys_proxy:
+            return {"host": sys_proxy[0], "port": sys_proxy[1], "username": "", "password": ""}
+    return None
+
+
+def _rabbit_publish(pika, rb, connection_host, connection_port, body):
+    """Abre conexao AMQP e publica a mensagem, aguardando o confirm (ack)."""
+    timeout = float(rb.get("timeout", 10))
+    queue = rb.get("queue", "coletor_maquina")
+
+    params = pika.ConnectionParameters(
+        host=connection_host,
+        port=int(connection_port),
+        virtual_host=rb.get("virtual_host", "/"),
+        credentials=pika.PlainCredentials(
+            rb.get("username", "guest"), rb.get("password", "guest")
+        ),
+        connection_attempts=int(rb.get("connection_attempts", 2)),
+        retry_delay=float(rb.get("retry_delay", 1)),
+        socket_timeout=timeout,
+        blocked_connection_timeout=timeout,
+        heartbeat=int(rb.get("heartbeat", 30)),
+    )
+
+    conn = pika.Connection(params, timeout=timeout)
+    try:
+        ch = _open_queue_channel(conn, queue, bool(rb.get("durable", True)), timeout)
+
+        # Publisher confirms: confirma que o broker recebeu a mensagem
+        confirmed = threading.Event()
+        nacked = threading.Event()
+
+        def _on_confirm(frame):
+            if isinstance(frame.method, pika.spec.Basic.Ack):
+                confirmed.set()
+            else:
+                nacked.set()
+
+        ch.confirm_delivery(_on_confirm, timeout=timeout)
+
+        ch.basic_publish(
+            exchange=rb.get("exchange", ""),
+            routing_key=rb.get("routing_key", "") or queue,
+            body=body,
+            properties=pika.BasicProperties(
+                content_type="application/json",
+                content_encoding="utf-8",
+                delivery_mode=2,  # persistente
+                app_id="coletor_maquina",
+                message_id=str(uuid.uuid4()),
+                timestamp=int(time.time()),
+            ),
+            mandatory=True,
+        )
+
+        if nacked.is_set():
+            raise RuntimeError("broker recusou (nack) a mensagem")
+
+        if not confirmed.wait(timeout):
+            raise TimeoutError("mensagem sem confirmacao (ack) do broker a tempo")
+
+        return len(body)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def send_to_rabbitmq(config, machine_info):
+    """Publica os dados da maquina em uma fila RabbitMQ via AMQP.
+
+    Suporta conexao direta e via proxy HTTP (CONNECT), configurado em
+    'rabbitmq.proxy' ou usando o proxy do sistema.
+
+    Retorna True em caso de sucesso, False em caso de falha e None se o
+    envio estiver desabilitado no config.json.
+    """
+    rb = config.get("rabbitmq", {}) or {}
+    if not rb.get("enabled", False):
+        print("[INFO] RabbitMQ desabilitado na configuracao (rabbitmq.enabled=false)")
+        return None
+
+    try:
+        import pika
+    except ImportError:
+        print("[ERRO] Biblioteca pika nao instalada. Execute: pip install pika")
+        return False
+
+    if not hasattr(pika, "Connection"):
+        print("[ERRO] Versao do pika muito antiga. Atualize: pip install -U 'pika>=1.5.1'")
+        return False
+
+    host = rb.get("host", "localhost")
+    port = int(rb.get("port", 5672))
+    queue = rb.get("queue", "coletor_maquina")
+
+    payload = _build_rabbit_payload(machine_info, config)
+    body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+
+    proxy = _parse_proxy_settings(rb)
+    if proxy and not proxy.get("host"):
+        proxy = None
+
+    tunnel = None
+    try:
+        # 1) Com proxy configurado, tenta primeiro por ele (redes internas)
+        if proxy:
+            if not PYSOCKS_AVAILABLE:
+                print("[AVISO] pysocks nao instalado; nao e possivel usar o proxy com RabbitMQ")
+            else:
+                print(f"[INFO] Conectando ao RabbitMQ via proxy "
+                      f"{proxy['host']}:{proxy['port']} -> {host}:{port} (fila '{queue}')")
+                tunnel = _ProxyTunnel(
+                    proxy["host"], proxy["port"], host, port,
+                    username=proxy.get("username"),
+                    password=proxy.get("password"),
+                    connect_timeout=float(rb.get("proxy_timeout", 8)),
+                )
+                try:
+                    local_port = tunnel.start()
+                    size = _rabbit_publish(pika, rb, "127.0.0.1", local_port, body)
+                    print(f"[SUCESSO] Dados publicados na fila '{queue}' "
+                          f"via proxy ({size} bytes)")
+                    return True
+                except Exception as e:
+                    print(f"[AVISO] Envio via proxy falhou: {type(e).__name__}: {e}")
+                finally:
+                    tunnel.close()
+                    tunnel = None
+
+        # 2) Conexao direta
+        print(f"[INFO] Conectando ao RabbitMQ: {host}:{port} (fila '{queue}')")
+        size = _rabbit_publish(pika, rb, host, port, body)
+        print(f"[SUCESSO] Dados publicados na fila '{queue}' ({size} bytes)")
+        return True
+    except Exception as e:
+        print(f"[ERRO] Falha ao enviar para o RabbitMQ: {type(e).__name__}: {e}")
+        return False
+    finally:
+        if tunnel is not None:
+            tunnel.close()
+
+
+class _Tee:
+    """Redireciona a saida para o console e para o arquivo de log."""
+
+    def __init__(self, *streams):
+        self._streams = [s for s in streams if s is not None]
+
+    def write(self, data):
+        for stream in self._streams:
+            try:
+                stream.write(data)
+                stream.flush()
+            except Exception:
+                pass
+
+    def flush(self):
+        for stream in self._streams:
+            try:
+                stream.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        return False
+
+
+def setup_logging():
+    """Grava a saida do agente em arquivo (util quando roda sem console)."""
+    try:
+        log_path = get_state_dir() / "agente.log"
+        if log_path.exists() and log_path.stat().st_size > 2 * 1024 * 1024:
+            old = log_path.with_name("agente.old.log")
+            try:
+                if old.exists():
+                    old.unlink()
+            except OSError:
+                pass
+            try:
+                log_path.replace(old)
+            except OSError:
+                pass
+        log_file = open(log_path, "a", encoding="utf-8")
+        log_file.write(f"\n===== {datetime.now().isoformat(timespec='seconds')} "
+                       f"(v{APP_VERSION}) =====\n")
+        sys.stdout = _Tee(sys.stdout, log_file)
+        sys.stderr = _Tee(sys.stderr, log_file)
+    except Exception as e:
+        print(f"[AVISO] Nao foi possivel habilitar log em arquivo: {e}")
+
+
+def _prepare_machine_info(config):
+    """Coleta os dados e inclui a identificacao unica do agente."""
+    info = collect_machine_info()
+    agente = config.get("agente", {}) or {}
+    estrategia = _normalize_id_estrategia(agente.get("id_estrategia", "auto"))
+    agent_id, origem = get_agent_id(info, estrategia)
+
+    info["agent_id"] = agent_id
+    info["agent_id_origem"] = origem
+    info["agent_id_estrategia"] = estrategia
+    info["agent_version"] = APP_VERSION
+    info["agent_hostname"] = info.get("hostname", "-")
+    info["fleet_hint"] = _build_fleet_hint(info)
+    return info
+
+
+def _last_send_path():
+    return get_state_dir() / "ultimo_envio.txt"
+
+
+def _read_last_send():
+    raw = _read_text(_last_send_path())
+    try:
+        return datetime.fromisoformat(raw)
+    except Exception:
+        return None
+
+
+def _mark_last_send():
+    _write_text(_last_send_path(), datetime.now().isoformat(timespec="seconds"))
+
+
+def _task_names(config):
+    agente = config.get("agente", {}) or {}
+    base = agente.get("nome_tarefa") or TASK_BASE_NAME
+    return (f"{base}_Diario",)
+
+
+def _agent_launch():
+    """Retorna (executavel, argumentos) para iniciar o agente."""
+    if getattr(sys, "frozen", False):
+        return str(Path(sys.executable).resolve()), "--agente"
+    return sys.executable, f'"{Path(__file__).resolve()}" --agente'
+
+
+def _ps_quote(text):
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def create_shortcut(lnk_path, target, arguments="", working_dir=""):
+    """Cria um atalho .lnk via WScript.Shell (nao exige admin)."""
+    lnk_path = Path(lnk_path)
+    try:
+        lnk_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    script = (
+        "$ws = New-Object -ComObject WScript.Shell; "
+        f"$s = $ws.CreateShortcut({_ps_quote(lnk_path)}); "
+        f"$s.TargetPath = {_ps_quote(target)}; "
+        f"$s.Arguments = {_ps_quote(arguments)}; "
+        f"$s.WorkingDirectory = {_ps_quote(working_dir or str(Path(target).parent))}; "
+        f"$s.Description = {_ps_quote(APP_NAME)}; "
+        "$s.Save()"
+    )
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive",
+         "-ExecutionPolicy", "Bypass", "-Command", script],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        detalhe = (result.stderr or result.stdout or "").strip()
+        print(f"[AVISO] Falha ao criar atalho {lnk_path}: {detalhe}")
+        return False
+    return True
+
+
+def install_scheduled_tasks(config, hora=None):
+    """Agenda o envio diario e a verificacao a cada logon.
+
+    - Tarefa diaria no Agendador de Tarefas (funciona sem admin);
+    - Atalho na pasta Inicializar do usuario (roda no logon, sem admin).
+    O controle de intervalo garante no maximo 1 envio por dia.
+    """
+    agente = config.get("agente", {}) or {}
+    hora = hora or agente.get("hora_envio", "09:00")
+    (diaria,) = _task_names(config)
+    target, arguments = _agent_launch()
+
+    print(f"[INFO] Criando tarefa diaria '{diaria}' as {hora}...")
+    resultado = subprocess.run(
+        ["schtasks", "/Create", "/TN", diaria, "/TR", f'"{target}" {arguments}',
+         "/SC", "DAILY", "/ST", hora, "/F"],
+        capture_output=True, text=True,
+    )
+    if resultado.returncode != 0:
+        detalhe = (resultado.stderr or resultado.stdout or "").strip()
+        print(f"[ERRO] Falha ao criar a tarefa diaria: {detalhe}")
+        return False
+
+    lnk = _shortcut_paths()["startup"]
+    print(f"[INFO] Criando atalho de inicializacao: {lnk}")
+    if not create_shortcut(lnk, target, arguments, str(Path(target).parent)):
+        return False
+
+    print(f"[SUCESSO] Agente agendado: diariamente as {hora} e na inicializacao do Windows")
+    return True
+
+
+def remove_scheduled_tasks(config):
+    """Remove a tarefa diaria e o atalho de inicializacao."""
+    for nome in _task_names(config):
+        print(f"[INFO] Removendo tarefa '{nome}'...")
+        subprocess.run(
+            ["schtasks", "/Delete", "/TN", nome, "/F"],
+            capture_output=True, text=True,
+        )
+
+    lnk = _shortcut_paths()["startup"]
+    try:
+        if lnk.exists():
+            lnk.unlink()
+            print(f"[INFO] Atalho de inicializacao removido: {lnk}")
+    except OSError as e:
+        print(f"[AVISO] Nao foi possivel remover {lnk}: {e}")
+    return True
+
+
+def _shortcut_paths():
+    appdata = os.environ.get("APPDATA", "")
+    programs = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+    startup = programs / "Startup"
+    desktop = Path(os.environ.get("USERPROFILE", "")) / "Desktop"
+    return {
+        "start": programs / f"{APP_NAME}.lnk",
+        "startup": startup / f"{APP_NAME}.lnk",
+        "desktop": desktop / f"{APP_NAME}.lnk",
+    }
+
+
+def _uninstall_registry_key():
+    return r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ColetorMaquina"
+
+
+def uninstall_agent(config):
+    """Remove tarefas, atalhos, registro e os arquivos do agente."""
+    print("[INFO] Desinstalando o agente...")
+    remove_scheduled_tasks(config)
+
+    for label, path in _shortcut_paths().items():
+        try:
+            if path.exists():
+                path.unlink()
+                print(f"[INFO] Atalho removido ({label}): {path}")
+        except OSError as e:
+            print(f"[AVISO] Nao foi possivel remover o atalho {path}: {e}")
+
+    try:
+        import winreg
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, _uninstall_registry_key())
+        print("[INFO] Registro de desinstalacao removido")
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print(f"[AVISO] Nao foi possivel remover o registro: {e}")
+
+    if getattr(sys, "frozen", False):
+        install_dir = Path(sys.executable).resolve().parent
+    else:
+        install_dir = Path(__file__).resolve().parent
+
+    print(f"[INFO] Removendo arquivos de {install_dir} ...")
+    if install_dir.name.lower() == "coletor_maquina":
+        subprocess.Popen(
+            f'cmd /c ping -n 3 127.0.0.1 >nul & rmdir /s /q "{install_dir}"',
+            shell=True,
+        )
+        print("[SUCESSO] Desinstalacao concluida. Os arquivos serao removidos em instantes.")
+    else:
+        print("[AVISO] Diretorio nao reconhecido como instalacao; remova manualmente se necessario.")
+    return True
+
+
+def _should_send(config):
+    """Controla o envio 1x por dia (intervalo configurado)."""
+    agente = config.get("agente", {}) or {}
+    intervalo_horas = float(agente.get("intervalo_horas", 24))
+    last = _read_last_send()
+    if last is None:
+        return True
+    elapsed = (datetime.now() - last).total_seconds() / 3600.0
+    if elapsed >= intervalo_horas:
+        return True
+    print(f"[INFO] Ultimo envio: {last.isoformat(timespec='seconds')} "
+          f"({elapsed:.1f}h atras). Intervalo configurado: {intervalo_horas:.0f}h.")
     return False
 
 
-def main():
-    print("=" * 50)
-    print("Coletor de Informações da Máquina - Versão Completa")
-    print("=" * 50)
-
-    config = load_config()
-    print(f"[INFO] Configuração carregada: {get_config_path()}")
+def send_once(config, force=False):
+    """Executa a coleta e o envio (respeitando o intervalo do agente)."""
+    if not force and not _should_send(config):
+        print("[INFO] Envio diario ja realizado; nada a fazer.")
+        return True
 
     print("[INFO] Coletando informações da máquina...")
-    machine_info = collect_machine_info()
-    
-    print("[INFO] Informações coletadas:")
+    machine_info = _prepare_machine_info(config)
+
+    print(f"[INFO] Identificação do agente: {machine_info['agent_id']} "
+          f"(origem: {machine_info['agent_id_origem']}, "
+          f"estratégia: {machine_info['agent_id_estrategia']})")
     print(json.dumps(machine_info, indent=2, ensure_ascii=False))
 
-    print("[INFO] Enviando para MongoDB Atlas...")
-    success = send_to_mongodb(config, machine_info)
+    result = send_to_rabbitmq(config, machine_info)
+    if result is None:
+        return True  # envio desabilitado na configuracao
+    if result:
+        _mark_last_send()
+    return bool(result)
 
-    if success:
-        print("\n[SUCESSO] Coleta e envio concluídos com sucesso!")
-        sys.exit(0)
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="coletor_maquina",
+        description="Agente de coleta de dados da maquina e envio para o RabbitMQ.",
+    )
+    parser.add_argument("--agente", action="store_true",
+                        help="envia somente se passou o intervalo configurado (1x/dia)")
+    parser.add_argument("--forcar", action="store_true",
+                        help="com --agente, envia mesmo dentro do intervalo")
+    parser.add_argument("--instalar-tarefa", action="store_true",
+                        help="cria as tarefas do Windows (diaria + logon)")
+    parser.add_argument("--remover-tarefa", action="store_true",
+                        help="remove as tarefas do Windows")
+    parser.add_argument("--desinstalar", action="store_true",
+                        help="remove tarefas, atalhos, registro e arquivos")
+    parser.add_argument("--hora", default=None,
+                        help="horario do envio diario no formato HH:MM (padrao: 09:00)")
+    parser.add_argument("--versao", action="store_true", help="mostra a versao")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+
+    if args.versao:
+        print(f"{APP_NAME} v{APP_VERSION}")
+        return 0
+
+    setup_logging()
+
+    print("=" * 50)
+    print(f"{APP_NAME} v{APP_VERSION}")
+    print("=" * 50)
+
+    try:
+        config = load_config()
+    except SystemExit as e:
+        return int(e.code or 1)
+
+    print(f"[INFO] Configuração carregada: {get_config_path()}")
+
+    if args.instalar_tarefa:
+        return 0 if install_scheduled_tasks(config, args.hora) else 1
+    if args.remover_tarefa:
+        return 0 if remove_scheduled_tasks(config) else 1
+    if args.desinstalar:
+        return 0 if uninstall_agent(config) else 1
+
+    if args.agente:
+        ok = send_once(config, force=args.forcar)
     else:
-        print("\n[FALHA] Erro ao enviar dados para o MongoDB.")
-        sys.exit(1)
+        ok = send_once(config, force=True)
+
+    if ok:
+        print("\n[SUCESSO] Coleta e envio concluídos com sucesso!")
+        return 0
+
+    print("\n[FALHA] Erro ao enviar dados para o RabbitMQ.")
+    return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
